@@ -11,7 +11,7 @@
 ## 安装（SkillHub）
 
 ```bash
-npx --yes clawhub@0.23.3 install llmfill@1.0.8    # 安装器与 skill 均锁定已审计版本
+npx --yes clawhub@0.23.3 install llmfill@1.0.9    # 安装器与 skill 均锁定已审计版本
 ```
 
 执行前可先做**完整性校验（fail-closed）**——从 npm registry 实时取 digest
@@ -20,11 +20,11 @@ npx --yes clawhub@0.23.3 install llmfill@1.0.8    # 安装器与 skill 均锁定
 ```bash
 expected='sha512-VwM6FQrZVarFRDiEqG42npUeyCu/iLhPnpO+b7kKIGRXv+TA6Lb8pboHnIgT6cmjFEnW3j/pTbshWeDQMQ7QWQ=='
 [ "$(npm view clawhub@0.23.3 dist.integrity)" = "$expected" ] \
-  && npx --yes clawhub@0.23.3 install llmfill@1.0.8 \
+  && npx --yes clawhub@0.23.3 install llmfill@1.0.9 \
   || echo 'clawhub@0.23.3 完整性校验失败，已中止安装'
 ```
 
-> 供应链说明：安装器锁定 `clawhub@0.23.3`，skill 锁定 `llmfill@1.0.8`，二者均固定到
+> 供应链说明：安装器锁定 `clawhub@0.23.3`，skill 锁定 `llmfill@1.0.9`，二者均固定到
 > 已审计的具体版本（`--yes` 跳过首次安装的交互确认，适配 agent 非交互场景）。
 > 升级任一版本前请先核对新版本再更新此处版本号。注意：锁定版本不等于强制校验
 > integrity；需要严格校验时，请先核对 npm registry digest 再执行。
@@ -57,6 +57,10 @@ python scripts/llmfill.py fill 表单.docx --kb <kb_id>
 
 ## 版本
 
+- `1.0.9`：fill 命令对齐后端契约——新增 `--material`（一次性参考资料，随模板同传、
+  不落库）与 `--prefill-font-color`/`--prefill-bg-color`；`answer_source`/`mode`
+  走后端默认，不再作为 skill 参数暴露；费用预估 `/estimate` 纳入资料与知识库；
+  参考资料明确「一次性提交 vs 知识库分开提交」两条通道。
 - `1.0.8`：README 安装命令与版本说明对齐至 1.0.7（仅文档更新）。
 - `1.0.7`：优化部分secrets的描述。
 - `1.0.6`：`--token-env` 新增 secret 引用/掩码占位符识别（`store:xxx` / `***` 直接

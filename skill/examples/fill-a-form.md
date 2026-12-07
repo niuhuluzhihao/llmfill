@@ -25,10 +25,10 @@ $ python scripts/llmfill.py kb ls --json
 ## 3. 填写
 
 ```bash
-$ python scripts/llmfill.py fill 供应商尽调问卷.docx --kb kb-2026 --source hybrid
+$ python scripts/llmfill.py fill 供应商尽调问卷.docx --kb kb-2026
 已提交批次 b_9f2a（1 个文件），预估费用约 0.3 元（实际以处理结果为准），开始轮询处理进度…
   进度 35%（0/1 完成）
-  进度 80%（0/1 完成），阶段：填写答案
+  进度 80%（0/1 完成）
 处理完成（completed），实际费用 1.28 元，结果已下载：/path/to/供应商尽调问卷_processed.docx、/path/to/供应商尽调问卷_clean.docx
 ```
 

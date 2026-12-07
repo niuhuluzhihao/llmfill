@@ -483,7 +483,7 @@ class TestCli:
         assert "入库完成" in out
 
     def test_kb_upload_json_output(self, tmp_path, monkeypatch, capsys):
-        """kb upload --json 应输出机器可读结果（修复：此前 JSON 模式无任何输出）。"""
+        """kb upload --json 应输出机器可读结果。"""
         monkeypatch.setattr(config_mod, "CONFIG_PATH", tmp_path / "c.json")
         monkeypatch.setenv("LLMFILL_API_KEY", "aif_xxxx1234")
         import llmfill
@@ -782,3 +782,94 @@ class TestCli:
         assert "aif_secret" not in captured.out + captured.err
         cfg = config_mod.load_config()
         assert cfg["api_key"] == "aif_secret"
+
+
+# ---------------------------------------------------------------------------
+# fill 命令与后端契约对齐：material_files / kb_ids 进 estimate /
+# personalized_settings
+# ---------------------------------------------------------------------------
+
+
+class TestFillContract:
+    """fill 上传/预估的 multipart 字段要与 llm-office 当前契约一致。"""
+
+    def _run_fill(self, monkeypatch, tmp_path, extra_argv):
+        import llmfill
+
+        monkeypatch.setattr(config_mod, "CONFIG_PATH", tmp_path / "c.json")
+        monkeypatch.setattr(config_mod, "CONFIG_DIR", tmp_path)
+        monkeypatch.setenv("LLMFILL_API_KEY", "aif_xxxx1234")
+
+        calls = []
+
+        def fake_request(base, key, method, path, **kw):
+            calls.append((method, path, kw))
+            if path == "/v1/documents/estimate":
+                return {"total_cost": 0.5}
+            if path == "/v1/documents/upload":
+                return {"batch_id": "b_1", "status": "pending", "total_count": 1, "tasks": []}
+            if path == "/v1/documents/b_1/status":
+                return {"status": "completed", "progress": 100,
+                        "completed_count": 1, "total_count": 1, "failed_count": 0,
+                        "tasks": [{"cost": 0.4}]}
+            raise ApiError("NOT_MOCKED", f"{method} {path}")
+
+        monkeypatch.setattr(llmfill, "request_json", fake_request)
+        monkeypatch.setattr(
+            llmfill, "poll_until_done",
+            lambda **kw: {"status": "completed", "progress": 100,
+                          "completed_count": 1, "total_count": 1, "failed_count": 0,
+                          "tasks": [{"cost": 0.4}]},
+        )
+        monkeypatch.setattr(
+            llmfill, "_download_batch_results",
+            lambda cfg, bid, out_dir, clean_only=False: [],
+        )
+
+        docx = tmp_path / "表单.docx"
+        docx.write_bytes(b"PK-fake-docx")
+        mat = tmp_path / "资料.pdf"
+        mat.write_bytes(b"%PDF-fake")
+
+        rc = llmfill.main(["fill", str(docx)] + extra_argv)
+        return rc, calls
+
+    def test_upload_sends_only_reference_and_colors(self, tmp_path, monkeypatch):
+        """upload 只带 kb_ids + personalized_settings + files/material_files。"""
+        rc, calls = self._run_fill(monkeypatch, tmp_path, [
+            "--kb", "kb-1", "--material", str(tmp_path / "资料.pdf"),
+            "--prefill-font-color", "#FF0000",
+        ])
+        assert rc == 0
+        upload = next(c for c in calls if c[0] == "POST" and c[1] == "/v1/documents/upload")
+        form = upload[2]["form_fields"]
+        assert "answer_source" not in form
+        assert "mode" not in form
+        assert form["kb_ids"] == '["kb-1"]'
+        assert json.loads(form["personalized_settings"])["prefill_font_color"] == "#FF0000"
+        fields = [f[0] for f in upload[2]["files"]]
+        assert fields.count("files") == 1
+        assert fields.count("material_files") == 1
+
+    def test_upload_material_only_single_submission(self, tmp_path, monkeypatch):
+        """一次性资料（--material）随模板同一次上传：不落库、不带 kb_ids。"""
+        rc, calls = self._run_fill(monkeypatch, tmp_path, [
+            "--material", str(tmp_path / "资料.pdf"),
+        ])
+        assert rc == 0
+        upload = next(c for c in calls if c[0] == "POST" and c[1] == "/v1/documents/upload")
+        form = upload[2]["form_fields"]
+        assert "kb_ids" not in form
+        fields = [f[0] for f in upload[2]["files"]]
+        assert fields.count("files") == 1
+        assert fields.count("material_files") == 1
+
+    def test_estimate_includes_kb_and_material(self, tmp_path, monkeypatch):
+        rc, calls = self._run_fill(monkeypatch, tmp_path, [
+            "--kb", "kb-1", "--material", str(tmp_path / "资料.pdf"),
+        ])
+        assert rc == 0
+        est = next(c for c in calls if c[0] == "POST" and c[1] == "/v1/documents/estimate")
+        assert est[2]["form_fields"]["kb_ids"] == '["kb-1"]'
+        fields = [f[0] for f in est[2]["files"]]
+        assert "material_files" in fields

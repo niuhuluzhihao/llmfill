@@ -9,7 +9,7 @@
     python scripts/llmfill.py config                      # 首次配置（API Key）
     python scripts/llmfill.py whoami                     # 令牌自检 + 余额
     python scripts/llmfill.py discover                   # 拉取接口清单（自动发现）
-    python scripts/llmfill.py fill 表单.docx [--kb KB_ID] # AI 填写 -> 下载
+    python scripts/llmfill.py fill 表单.docx [--kb KB_ID] [--material 资料.pdf] # AI 填写 -> 下载
     python scripts/llmfill.py kb ls                       # 知识库列表
 
 注：不提供检索（search）命令 -- 检索是服务端填写链路的内部行为，
@@ -45,35 +45,6 @@ from api_client import ApiError, download_file, poll_until_done, request_json
 # fill/kb 上传的轮询参数：3s 起步指数退避（上限 15s），总超时 30 分钟
 POLL_INTERVAL = 3.0
 POLL_TIMEOUT = 30 * 60
-
-ANSWER_SOURCES = ("knowledge_base", "internet", "hybrid", "llm_only")
-
-# 处理阶段（status.tasks[].stages 的 key）：进度反馈时提示当前在做什么，
-# 解决「长时间卡在 60% 无阶段信息」的体验问题。
-STAGE_LABELS = {
-    "upload": "上传解析",
-    "generate_questions": "生成问题",
-    "retrieve_questions": "检索知识库",
-    "fill_answers": "填写答案",
-    "finalize": "收尾结算",
-}
-# 视为「进行中」的阶段状态取值（服务端字段，防御式覆盖多种写法）
-_ACTIVE_STAGE_STATUS = ("processing", "in_progress", "running", "started")
-
-
-def _current_stage(state: dict) -> str | None:
-    """从批次状态提取当前进行中的阶段名（结构差异防御式，取不到返回 None）。"""
-    for task in state.get("tasks") or []:
-        stages = task.get("stages")
-        if isinstance(stages, dict):
-            for name, info in stages.items():
-                if isinstance(info, dict) and info.get("status") in _ACTIVE_STAGE_STATUS:
-                    return name
-        elif isinstance(stages, list):
-            for s in stages:
-                if isinstance(s, dict) and s.get("status") in _ACTIVE_STAGE_STATUS:
-                    return s.get("name") or s.get("stage")
-    return None
 
 
 # ---------------------------------------------------------------------------
@@ -228,7 +199,7 @@ def cmd_config(args, out: Output) -> None:
     new_token = False  # 本次是否输入了新令牌（决定验证失败时是否保留旧值）
     if args.token_env:
         # 从环境变量读令牌：不进 shell 历史/进程列表，终端也不回显。
-        # 仅允许专用变量名，防止误读无关密钥（对应审计 T09）
+        # 仅允许专用变量名，防止误读无关密钥
         if args.token_env not in TOKEN_ENV_ALLOWLIST:
             raise ApiError(
                 "CONFIG_REQUIRED",
@@ -264,7 +235,7 @@ def cmd_config(args, out: Output) -> None:
     if not api_key:
         raise ApiError("CONFIG_REQUIRED", "缺少 API Key（--token-env / --token 或交互输入）")
 
-    # 先远程验证，通过后才把候选令牌落盘（对应审计 T09：验证失败不持久化新凭据）
+    # 先远程验证，通过后才把候选令牌落盘（验证失败不持久化新凭据）
     old_stored = cfg.get("api_key")
     try:
         whoami = request_json(base_url, api_key, "GET", "/v1/account/whoami")
@@ -372,29 +343,44 @@ def cmd_fill(args, out: Output) -> None:
     if not files:
         raise ApiError("VALIDATION_ERROR", "请至少提供一个 .docx 文件")
 
+    # 一次性参考资料（--material）：与模板分字段上传（material_files），
+    # 仅本次任务生效、不落用户知识库。
+    materials = [_read_file_bytes(p) for p in args.material]
+
     # 预估费用：独立 /estimate 端点（upload 响应不含 cost_estimate）。
     # 仅供展示，实扣以完成后 status 的 tasks[].cost 为准；estimate 失败不阻塞提交。
     estimate = None
     try:
-        est_resp = api("POST", "/v1/documents/estimate",
-                       files=[("files", n, b) for n, b in files])
+        est_form: dict[str, str] = {}
+        if args.kb:
+            est_form["kb_ids"] = json.dumps(args.kb)
+        est_resp = api(
+            "POST", "/v1/documents/estimate",
+            form_fields=est_form,
+            files=[("files", n, b) for n, b in files]
+                  + [("material_files", n, b) for n, b in materials],
+        )
         estimate = est_resp.get("total_cost") if isinstance(est_resp, dict) else None
     except ApiError:
         estimate = None
 
-    # 上传（multipart：files[] + answer_source + kb_ids）。
+    # 上传（multipart：files[] + material_files[] + kb_ids + personalized_settings）。
     # 费用链路：余额不足时上游入队前 402 拒单（message 带预估金额与充值
     # 指引）；实扣金额在完成后从 status 的 tasks[].cost 提取（actual_cost）。
-    form: dict[str, str] = {"answer_source": args.source}
+    form: dict[str, str] = {}
     if args.kb:
         form["kb_ids"] = json.dumps(args.kb)
-    if args.mode:
-        form["mode"] = args.mode
+    if args.prefill_font_color or args.prefill_bg_color:
+        form["personalized_settings"] = json.dumps({
+            "prefill_font_color": args.prefill_font_color or "#0000FF",
+            "prefill_bg_color": args.prefill_bg_color or "",
+        })
 
     upload_resp = api(
         "POST", "/v1/documents/upload",
         form_fields=form,
-        files=[("files", n, b) for n, b in files],
+        files=[("files", n, b) for n, b in files]
+              + [("material_files", n, b) for n, b in materials],
     )
     batch_id = upload_resp.get("batch_id")
     if not batch_id:
@@ -415,10 +401,8 @@ def cmd_fill(args, out: Output) -> None:
 
     def on_tick(ticks, state):
         if not out.as_json and ticks % 3 == 0:  # 每 3 次轮询报一次进度，避免刷屏
-            stage = _current_stage(state)
-            stage_txt = f"，阶段：{STAGE_LABELS.get(stage, stage)}" if stage else ""
             print(f"  进度 {state.get('progress', 0)}%"
-                  f"（{state.get('completed_count', 0)}/{state.get('total_count', '?')} 完成）{stage_txt}")
+                  f"（{state.get('completed_count', 0)}/{state.get('total_count', '?')} 完成）")
 
     state = poll_until_done(
         interval=POLL_INTERVAL, timeout=POLL_TIMEOUT,
@@ -577,8 +561,7 @@ def cmd_kb(args, out: Output) -> None:
                     print(f"{name}：入库完成（可检索）")
         if failed:
             raise ApiError("UPLOAD_FAILED", f"{len(failed)} 个文件失败：{'、'.join(failed)}")
-        # --json 时同样输出结果（此前 upload 分支在 JSON 模式下无任何输出，
-        # 导致 agent 只能再调 kb docs 确认入库状态）
+        # --json 时同样输出结果，避免 agent 只能再调 kb docs 确认入库状态
         out.result(
             {"kb_id": args.kb_id, "uploaded": uploaded, "failed": failed},
             ok=f"已上传 {len(uploaded)} 个文件到知识库 {args.kb_id}（入库完成，可检索）",
@@ -622,11 +605,11 @@ def build_parser() -> argparse.ArgumentParser:
     # fill
     p = sub.add_parser("fill", help="上传 .docx 智能填写并下载结果")
     p.add_argument("files", nargs="+", help=".docx 文件路径（可多个）")
-    p.add_argument("--source", default="hybrid", choices=ANSWER_SOURCES,
-                   help="答案来源（默认 hybrid）")
+    p.add_argument("--material", action="append", default=[], metavar="FILE",
+                   help="一次性参考资料文件（可多次；仅本次任务生效，不落知识库）")
     p.add_argument("--kb", action="append", help="挂载的知识库 ID（可多次）")
-    p.add_argument("--mode", default="fast", choices=("fast", "economy"),
-                   help="处理模式（默认 fast）")
+    p.add_argument("--prefill-font-color", default="", help="预填答案字体颜色（如 #0000FF）")
+    p.add_argument("--prefill-bg-color", default="", help="预填答案底色色号（默认空）")
     p.add_argument("--clean", action="store_true", help="只下载纯净版（默认同时下载标注版+纯净版）")
     p.add_argument("--no-download", action="store_true", help="完成后不自动下载")
     p.add_argument("--out", default=None, help="下载目录（默认：第一个模板所在目录）")

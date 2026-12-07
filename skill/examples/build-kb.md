@@ -40,11 +40,11 @@ $ python scripts/llmfill.py kb docs kb-7c3e
 ## 4. 填表时挂载知识库
 
 ```bash
-$ python scripts/llmfill.py fill 退货申请表.docx --kb kb-7c3e --source knowledge_base
+$ python scripts/llmfill.py fill 退货申请表.docx --kb kb-7c3e
 费用预估：0.3 元（后端按页计费，实际以处理结果为准）
 已提交批次 b_9f2a（1 个文件），开始轮询处理进度…
 处理完成（completed），结果已下载：./退货申请表_processed.docx、./退货申请表_clean.docx
 ```
 
-`--source knowledge_base` 强制只从知识库取答案（可溯源）；`hybrid`
-会联网补充；`llm_only` 忽略知识库纯用大模型。
+挂载 `--kb` 后，服务端处理时按槽位从知识库检索答案。参考资料也可用
+`--material` 一次性上传（仅本次任务生效、不落库）。

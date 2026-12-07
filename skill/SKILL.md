@@ -130,7 +130,8 @@ secrets 不会注入本地脚本，故 agent 场景请走上面的「用户本�
 ```bash
 # 智能填写：上传 -> 自动轮询 -> 下载结果到模板所在目录
 python scripts/llmfill.py fill 表单.docx
-python scripts/llmfill.py fill 尽调问卷.docx --kb kb-xxx --source hybrid
+python scripts/llmfill.py fill 尽调问卷.docx --kb kb-xxx                # 挂载知识库
+python scripts/llmfill.py fill 表单.docx --material 资料.pdf            # 一次性参考资料（不落库）
 python scripts/llmfill.py fill a.docx b.docx --clean          # 只下纯净版（默认两个版本都下）
 python scripts/llmfill.py fill-status b_xxx                   # 查批次进度
 python scripts/llmfill.py fill-download b_xxx --clean --out ./结果/
@@ -150,22 +151,22 @@ python scripts/llmfill.py discover                            # 接口自动发�
 ## 关键语义
 
 - **计费**（按 token 用量）：费用知情的三个节点--
-  ① **提交后**：fill 立即打印「预估费用约 X 元（实际以处理结果为准）」，
-  取 upload 响应的 `cost_estimate`，与后端入队前校验同口径；
+  ① **提交前**：fill 先调 `/estimate` 端点打印「预估费用约 X 元（实际以处理结果为准）」；
   ② **上传时**：余额不足 llm-office 入队前直接拒单（402 `INSUFFICIENT_QUOTA`），
   message 含本次预估费用与充值指引；
   ③ **完成时**：实扣金额从 status 的 `tasks[].cost` 提取，fill 返回
   `actual_cost`，**向用户汇报以它为准**。不会白跑算力。
-- **答案来源** `--source`：`knowledge_base`（仅知识库）/ `internet`（联网）/
-  `hybrid`（混合，默认）/ `llm_only`（纯大模型，忽略 kb）。
+- **参考资料**：按「是否复用」选通道——
+  ① **一次性提交**：`--material 资料.pdf` 随模板同一次上传（不落库、仅本次
+  生效），只用一次的资料走这条，一步到位。
+  ② **分开提交（知识库）**：先 `kb create` + `kb upload` 落库，再 `fill --kb`
+  挂载；资料持久化、可跨多次填写复用，同一批资料要反复用才走这条。
 - **异步与完成通知**：fill 与 kb upload 是异步任务，命令内部自动轮询（约
   30 分钟超时），**无需用户/agent 手动建轮询 automation**——fill 单条命令
   完成「上传 → 轮询 → 下载 → 主动汇报实际费用与结果绝对路径」，完成即报告。
   kb upload 的入库进度由文档列表 `parse_status` 派生（kb docs 可查）。
-- **阶段进度**：处理分 5 阶段 `upload → generate_questions → retrieve_questions
-  → fill_answers → finalize`，其中 `retrieve_questions`（检索知识库）最耗时，
-  进度可能长时间停在 60% 附近——这是正常的检索等待，不是卡死。fill 会在进度
-  后附带「阶段：检索知识库」提示（服务端 status 的 `tasks[].stages` 提供）。
+- **进度**：fill 轮询时打印进度条（百分比 + 完成数/总数），服务端按阶段
+  推进；检索/资料入库阶段可能长时间停在某百分比不动——这是正常等待，不是卡死。
 - **结果路径**：fill 默认下载到**第一个模板所在目录**（`--out` 覆盖），并**同时
   下载标注版（`_processed.docx`）与纯净版（`_clean.docx`）两个文件**，完成时打印
   两个绝对路径；`--clean` 只下纯净版。

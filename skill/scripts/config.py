@@ -5,7 +5,7 @@
 环境变量 ``LLMFILL_BASE_URL`` / ``LLMFILL_API_KEY`` 优先级高于配置文件，
 便于 CI 或临时覆盖而不落盘。
 
-安全模型（对应审计 T09：未校验/未批准的凭据与文档外发目的地）：
+安全模型：
 - base_url 默认仅允许 ``https://www.llmfill.com``（含裸域 llmfill.com）；
 - 自定义 origin（自建/代理）必须显式批准：交互确认或 ``config --allow-custom``，
   批准结果持久化到 ``approved_origins``，之后每次调用 fail-closed 校验；

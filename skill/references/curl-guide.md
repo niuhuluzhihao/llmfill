@@ -59,8 +59,9 @@ curl -s -K ~/.llmfill/curl.conf https://www.llmfill.com/v1/account/whoami
 curl -s -X POST https://www.llmfill.com/v1/documents/upload \
   -K ~/.llmfill/curl.conf \
   -F "files=@表单.docx" \
-  -F "answer_source=hybrid" \
   -F 'kb_ids=["kb-xxx"]'          # 挂载知识库时才传
+# 可选参数：
+#   -F "material_files=@资料.pdf"   一次性参考资料（仅本次任务生效，不落库）
 # -> {"batch_id":"b_xxx","status":"pending",...}   记下 batch_id
 
 # 2. 轮询状态（每 5 秒重复执行，直到 status 为 completed/partial/failed）

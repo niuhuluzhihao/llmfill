@@ -21,10 +21,10 @@ multipart/form-data：
 
 | 字段 | 必填 | 默认 | 说明 |
 |------|------|------|------|
-| `files` | ✅ | - | .docx 文件列表（可多个） |
-| `answer_source` | ❌ | `hybrid` | `knowledge_base` / `internet` / `hybrid` / `llm_only` |
+| `files` | ✅ | - | 模板 .docx 文件列表（可多个） |
+| `material_files` | ❌ | - | 一次性参考资料列表（pdf/md/txt/docx/pptx/xlsx/html 等，仅本次任务生效） |
 | `kb_ids` | ❌ | `[]` | 知识库 ID 列表的 JSON 字符串，如 `["kb-1","kb-2"]` |
-| `mode` | ❌ | `fast` | `fast` / `economy` |
+| `personalized_settings` | ❌ | `{}` | JSON 字符串，如 `{"prefill_font_color":"#0000FF","prefill_bg_color":""}` |
 
 响应：`{batch_id, status: "pending", total_count, tasks: [...]}`
 
@@ -48,8 +48,8 @@ multipart/form-data：
 | `partial` | 部分成功（可下载已完成部分） |
 | `failed` | 全部失败 |
 
-任务内有 5 个阶段：`upload -> generate_questions -> retrieve_questions -> fill_answers -> finalize`，
-`stages.*.question_count` 可看生成的问题数。任务超时（2h）会在查询时标记 failed。
+任务按多个阶段推进（各阶段状态与进度在 `tasks[].stages` 里），检索/资料入库
+阶段可能长时间停在某百分比，属正常等待。任务超时（2h）会在查询时标记 failed。
 
 ## GET /v1/documents/{batch_id}/result
 
@@ -61,10 +61,10 @@ multipart/form-data：
 
 ## POST /v1/documents/estimate（独立端点）
 
-multipart 同 upload（只传 files），响应 `{total_cost, breakdown: [{filename, chars, cost}]}`。
-与后端入队前余额校验同口径。**upload 响应不含 cost_estimate**——fill 命令在
-提交前会先调用本端点拿预估并展示（best-effort，失败不阻塞提交）；前端上传前的
-费用确认页也在用此端点。
+multipart 同 upload（`files` + `material_files` + `kb_ids`），响应
+`{total_cost, breakdown: [...], template_chars, material_chars, kb_chars}`。
+**upload 响应不含 cost_estimate**——fill 命令在提交前会先调用本端点拿预估并展示
+（best-effort，失败不阻塞提交）；前端上传前的费用确认页也在用此端点。
 
 ## 计费
 
