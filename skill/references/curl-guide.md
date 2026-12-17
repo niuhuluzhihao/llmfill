@@ -59,9 +59,9 @@ curl -s -K ~/.llmfill/curl.conf https://www.llmfill.com/v1/account/whoami
 curl -s -X POST https://www.llmfill.com/v1/documents/upload \
   -K ~/.llmfill/curl.conf \
   -F "files=@表单.docx" \
-  -F 'kb_ids=["kb-xxx"]'          # 挂载知识库时才传
+  -F "material_files=@资料.pdf"    # 一次性参考资料（推荐：仅本次任务生效，不落库）
 # 可选参数：
-#   -F "material_files=@资料.pdf"   一次性参考资料（仅本次任务生效，不落库）
+#   -F 'kb_ids=["kb-xxx"]'          资料需要反复复用才挂载知识库
 # -> {"batch_id":"b_xxx","status":"pending",...}   记下 batch_id
 
 # 2. 轮询状态（每 5 秒重复执行，直到 status 为 completed/partial/failed）
@@ -78,7 +78,9 @@ curl -s -OJ https://www.llmfill.com/v1/documents/b_xxx/result \
 轮询由 agent 自己执行：`sleep 5` 后重查，通常几十秒到几分钟。
 批次处理最长 2 小时。超时后可随时回来续查（第 2 步）。
 
-## 核心场景 B：建知识库并上传资料
+## 核心场景 B：建知识库并上传资料（资料需反复复用才走这条）
+
+> 一次性资料直接在「场景 A」用 `material_files` 随模板同传即可，无需建库。
 
 ```bash
 # 1. 建库 -> 返回 kb_id

@@ -54,8 +54,7 @@ English:
 
 **核心命令映射：**
 
-- 填写文档 -> `fill`
-- 建知识库 -> `kb create` + `kb upload`
+- 填写文档 -> `fill`（模板 + 参考资料一次上传）
 - 查余额/令牌状态 -> `whoami`
 - 接口发现 -> `discover`
 
@@ -68,8 +67,6 @@ English:
 - **网络**：仅访问 `https://www.llmfill.com`（自定义端点须显式批准，见下）
 - **文件读**：仅用户指定的 .docx / 上传文件路径
 - **文件写**：仅 `~/.llmfill/`（配置/缓存）与结果下载目录
-- **环境变量**：`LLMFILL_API_KEY` / `LLMFILL_BASE_URL` / `LLMFILL_ALLOW_INSECURE_HTTP`
-  / `LLMFILL_API_TOKEN`（`--token-env` 仅接受这两个令牌变量名，不读取其它变量）
 - **Shell**：仅运行本目录 `scripts/llmfill.py`（Python 3.10+ 标准库，零第三方依赖）
 
 - **数据上传提示**：执行 `fill`、`kb upload` 等上传命令前，如文档包含机密、受监管或内部敏感信息，必须先确认用户同意将该文档发送到
@@ -79,47 +76,27 @@ English:
     - 令牌泄露时立即到 https://www.llmfill.com/profile 删除并重建
 - **服务端点**：默认锁定 `https://www.llmfill.com`。改用自定义地址（自建/代理）须
   `config --base <url> --allow-custom`（或交互式确认）显式批准，批准绑定到精确
-  origin 并持久化；必须为 HTTPS（本地明文 HTTP 测试需设 `LLMFILL_ALLOW_INSECURE_HTTP=1`）。
+  origin 并持久化；必须为 HTTPS。
 - **知识库删除**：执行 `kb rm` 前确认目标知识库 ID，删除不可恢复；命令内置确认（交互环境需输入 y，非交互环境必须带 `--yes`）。
 - **结果校验**：AI 生成的填写内容可能有误差，正式使用前请人工复核。
 
 ## 首次配置（必须）
 
-**第一步：确认运行通道**
+首次使用先登录拿令牌，**推荐设备码登录（免复制粘贴）**：
 
 ```bash
-python --version 2>/dev/null || python3 --version 2>/dev/null
+python scripts/llmfill.py login
 ```
 
-- **有 Python（3.10+）**-> 用下方 CLI 命令（推荐：自动轮询/下载/错误解析）
-- **无 Python** -> 用 curl 直接调 API，完整操作手册见 `references/curl-guide.md`
-  （curl 在 Windows 10+/Linux/macOS 均自带，功能完全等价）
+CLI 打印授权链接并尝试自动打开浏览器，用户在浏览器点「允许」后令牌自动
+写入配置，全程无需复制粘贴。
 
-**第二步：配置 API Key**
+> **agent 执行注意**：login 本地最多等 90 秒；返回 `status: pending`（用户还没
+> 点「允许」）**不是失败**——把授权链接发给用户，请其点「允许」后告知你，
+> 再运行 `python scripts/llmfill.py login --resume` 续取即可，无需用户自己敲命令。
 
-> **agent 场景（默认运行方式）——不要碰令牌**：让**用户本人**在终端跑一次
-> `python scripts/llmfill.py config`（getpass 交互，令牌不进聊天/日志），或直接
-> 把令牌写进 `~/.llmfill/config.json` 的 `api_key` 字段。配置完后续所有命令
-> （fill / kb / whoami）自动读该文件，agent 全程无需接触令牌。
-
-仅当你在自己的 shell / CI 里、令牌已作为**真实环境变量**存在时：
-
-```bash
-python scripts/llmfill.py config --token-env LLMFILL_API_TOKEN
-```
-
-（`--token-env` 读的是真实环境变量，避免令牌出现在命令行历史；agent 平台的
-secrets 不会注入本地脚本，故 agent 场景请走上面的「用户本人配置」，勿用此命令。）
-
-令牌获取：引导用户去 https://www.llmfill.com/profile 注册登录 ->「API 密钥」
--> 创建令牌 -> 复制 `aif_` 开头字符串（忘记可随时点"查看令牌"再次获取，令牌永久不变）。
-
-配置存于 `~/.llmfill/config.json`（权限 600）。**服务地址默认内置
-`https://www.llmfill.com`，无需输入**；自建/代理部署改用 `--base` 指定自定义
-地址，并加 `--allow-custom` 显式批准（或交互式确认），批准结果持久化到
-`approved_origins`。直接编辑 `base_url` 字段、或只设 `LLMFILL_BASE_URL` 不会
-生效（fail-closed，防令牌/文档被静默发往第三方）。本地明文 HTTP 测试需设
-`LLMFILL_ALLOW_INSECURE_HTTP=1`。
+手动粘贴令牌（兜底）、无 Python 的 curl 通道、CI 环境变量等完整说明见
+`references/getting-started.md`。
 
 注意：注册新用户（邮箱验证）必须在网页完成，无法通过本 skill 注册。
 
@@ -128,25 +105,20 @@ secrets 不会注入本地脚本，故 agent 场景请走上面的「用户本�
 所有命令加 `--json` 可获得机器可读输出（推荐 agent 使用）。
 
 ```bash
-# 智能填写：上传 -> 自动轮询 -> 下载结果到模板所在目录
-python scripts/llmfill.py fill 表单.docx
-python scripts/llmfill.py fill 尽调问卷.docx --kb kb-xxx                # 挂载知识库
-python scripts/llmfill.py fill 表单.docx --material 资料.pdf            # 一次性参考资料（不落库）
-python scripts/llmfill.py fill a.docx b.docx --clean          # 只下纯净版（默认两个版本都下）
-python scripts/llmfill.py fill-status b_xxx                   # 查批次进度
+# 智能填写：一次上传「模板 + 参考资料」，自动轮询 -> 下载结果
+python scripts/llmfill.py fill 表单.docx --material 资料.pdf   # 推荐：模板 + 参考资料一次搞定
+python scripts/llmfill.py fill 表单.docx                       # 仅模板（答案从通用知识提取）
+python scripts/llmfill.py fill a.docx b.docx --clean           # 只下纯净版（默认两个版本都下）
+python scripts/llmfill.py fill-status b_xxx                    # 查批次进度
 python scripts/llmfill.py fill-download b_xxx --clean --out ./结果/
-
-# 知识库
-python scripts/llmfill.py kb ls                               # 列出
-python scripts/llmfill.py kb create --name "公司资料" --desc "..."
-python scripts/llmfill.py kb upload kb-xxx 资料.pdf 手册.docx  # 入库（自动轮询）
-python scripts/llmfill.py kb docs kb-xxx                      # 列文档（含入库状态）
-python scripts/llmfill.py kb rm kb-xxx --yes                  # 删除（不可恢复，非交互须 --yes）
 
 # 账号
 python scripts/llmfill.py whoami                              # 令牌自检 + 余额
 python scripts/llmfill.py discover                            # 接口自动发现
 ```
+
+资料需要**反复复用**才建知识库（`kb create` + `kb upload`），一次性资料直接
+`fill --material` 即可，无需建库。知识库完整命令见 `references/api-knowledge.md`。
 
 ## 关键语义
 
@@ -157,8 +129,8 @@ python scripts/llmfill.py discover                            # 接口自动发�
   ③ **完成时**：实扣金额从 status 的 `tasks[].cost` 提取，fill 返回
   `actual_cost`，**向用户汇报以它为准**。不会白跑算力。
 - **参考资料**：按「是否复用」选通道——
-  ① **一次性提交**：`--material 资料.pdf` 随模板同一次上传（不落库、仅本次
-  生效），只用一次的资料走这条，一步到位。
+  ① **一次性提交（推荐）**：`--material 资料.pdf` 随模板同一次上传（不落库、
+  仅本次生效），只用一次的资料走这条，一步到位。
   ② **分开提交（知识库）**：先 `kb create` + `kb upload` 落库，再 `fill --kb`
   挂载；资料持久化、可跨多次填写复用，同一批资料要反复用才走这条。
 - **异步与完成通知**：fill 与 kb upload 是异步任务，命令内部自动轮询（约
@@ -177,12 +149,13 @@ python scripts/llmfill.py discover                            # 接口自动发�
 - `INVALID_TOKEN`：令牌无效/已删除 -> 重新 `config`（网页上删除令牌会使其立即失效；令牌永久有效、可反复查看，不存在"重置"）
 - `NETWORK_ERROR`：base URL 不通或服务维护
 - `QUOTA_EXCEEDED`：知识库数/文件数超上限（默认 10 个/库）
-- `FILE_TOO_LARGE`：单文件超 10MB
+- `FILE_TOO_LARGE`：单文件超上限（知识库上传 10MB / 文档提交 50MB，message 含具体上限）
 - `METHOD_NOT_ALLOWED` / `NOT_FOUND`：接口不存在（如试图直接检索--本 skill 不提供）
 - 完整错误码表见 `references/errors.md`
 
 ## 深入阅读（按需加载）
 
+- `references/getting-started.md` - 首次配置（登录获取令牌，推荐先读）
 - `references/curl-guide.md` - **无 Python 环境的 curl 操作指南**（等价功能）
 - `references/api-documents.md` - 文档填写接口详解
 - `references/api-knowledge.md` - 知识库接口详解

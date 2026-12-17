@@ -6,16 +6,19 @@
 上传 .docx 自动填写并下载结果、建库/传资料（供填写时检索）。
 
 用法（agent 常用）：
-    python scripts/llmfill.py config                      # 首次配置（API Key）
+    python scripts/llmfill.py login                      # 首次登录（浏览器点一次授权，推荐）
+    python scripts/llmfill.py config                      # 手动配置（API Key 粘贴，兜底）
     python scripts/llmfill.py whoami                     # 令牌自检 + 余额
     python scripts/llmfill.py discover                   # 拉取接口清单（自动发现）
-    python scripts/llmfill.py fill 表单.docx [--kb KB_ID] [--material 资料.pdf] # AI 填写 -> 下载
+    python scripts/llmfill.py fill 表单.docx [--material 资料.pdf] [--kb KB_ID] # AI 填写 -> 下载
     python scripts/llmfill.py kb ls                       # 知识库列表
 
 注：不提供检索（search）命令 -- 检索是服务端填写链路的内部行为，
 网关只暴露网页前端在用的接口。
 
-认证：请求头 X-Auth-Token: aif_xxx（个人中心「API 密钥」生成）。
+认证：请求头 X-Auth-Token: aif_xxx。令牌获取两种方式：
+  1) login 设备码授权（推荐）：浏览器点一次授权，CLI 自动取回令牌；
+  2) 个人中心「API 密钥」页面创建后 config 粘贴（CI/高级用户兜底）。
 零第三方依赖，Python 3.10+ 标准库实现。
 """
 
@@ -28,11 +31,14 @@ import os
 import re
 import sys
 import time
+import webbrowser
 from pathlib import Path
 
 from config import (
+    CONFIG_DIR,
     ConfigError,
     DEFAULT_BASE_URL,
+    _tighten_perms,
     allow_insecure_http,
     is_default_base,
     load_config,
@@ -45,6 +51,13 @@ from api_client import ApiError, download_file, poll_until_done, request_json
 # fill/kb 上传的轮询参数：3s 起步指数退避（上限 15s），总超时 30 分钟
 POLL_INTERVAL = 3.0
 POLL_TIMEOUT = 30 * 60
+
+# 设备码登录轮询参数：本地阻塞轮询上限 90s（agent 命令默认 2 分钟超时内
+# 必须退出；未完成则提示 resume，device_code 在服务端授权窗口内可续取）
+LOGIN_POLL_TIMEOUT = 90.0
+
+# 登录态缓存（断点续取用）：存 device_code/user_code/过期时间
+LOGIN_STATE_PATH = CONFIG_DIR / "login_state.json"
 
 
 # ---------------------------------------------------------------------------
@@ -284,6 +297,186 @@ def _identity_text(data: dict) -> str:
         parts.append(f"令牌「{data['token_name']}」")
     parts.append(f"user_id={data.get('user_id')}")
     return "，".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# 子命令：login（设备码授权，RFC 8628）
+# ---------------------------------------------------------------------------
+
+
+def _load_login_state() -> dict | None:
+    """读取断点续取用的登录态；无文件或已损坏返回 None。"""
+    try:
+        data = json.loads(LOGIN_STATE_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _save_login_state(state: dict) -> None:
+    """持久化登录态（device_code 等），供 login --resume 续取。
+
+    device_code 是待授权凭据（等同半张令牌），权限与 config.json 一致收 600。
+    """
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    LOGIN_STATE_PATH.write_text(
+        json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    _tighten_perms(LOGIN_STATE_PATH)
+
+
+def _clear_login_state() -> None:
+    """登录完成/作废后删除登录态。"""
+    try:
+        LOGIN_STATE_PATH.unlink()
+    except OSError:
+        pass
+
+
+def _poll_login(base_url: str, state: dict, timeout: float) -> dict:
+    """轮询设备码端点直到授权完成/拒绝/过期/本地超时。
+
+    返回值：
+    - {"status": "token", "data": {...}}  授权完成，data 含 token 明文
+    - {"status": "pending"}               本地轮询超时，授权窗口内可 resume
+    - 其它情况抛 ApiError（access_denied / expired_token / 网络错误等）
+    """
+    device_code = state["device_code"]
+    interval = float(state.get("interval") or 5)
+    deadline = time.monotonic() + timeout
+
+    while time.monotonic() < deadline:
+        try:
+            data = request_json(
+                base_url, "", "POST", "/v1/auth/device/token",
+                json_body={"device_code": device_code},
+                timeout=30,
+            )
+            return {"status": "token", "data": data}
+        except ApiError as exc:
+            if exc.code == "authorization_pending":
+                pass  # 正常等待用户在浏览器完成授权
+            elif exc.code == "slow_down":
+                interval += 5  # RFC 8628：slow_down 每次至少加 5 秒退避
+            else:
+                raise  # access_denied / expired_token / 网络错误等直接抛出
+        time.sleep(min(interval, max(deadline - time.monotonic(), 0)))
+    return {"status": "pending"}
+
+
+def cmd_login(args, out: Output) -> None:
+    """设备码登录：申请授权码 -> 打开浏览器 -> 轮询取回 aif_ 令牌。
+
+    一次成功后令牌写入 config.json，后续命令照常使用；浏览器没点完时
+    可用 `login --resume` 在授权窗口内续取（服务端窗口默认 15 分钟）。
+    """
+    cfg = load_config(require=False, check_approval=False)
+    base_url = validate_base_url(
+        cfg.get("base_url") or DEFAULT_BASE_URL,
+        allow_insecure=allow_insecure_http(),
+    )
+    if not is_default_base(base_url):
+        _approve_custom_base(cfg, base_url, args.allow_custom)
+
+    # --resume：沿用服务端仍在授权窗口内的会话；否则新建
+    state = _load_login_state() if args.resume else None
+    if state and time.time() > float(state.get("expires_at") or 0):
+        state = None  # 本地记录已过期，作废重开
+    if state is None:
+        resp = request_json(
+            base_url, "", "POST", "/v1/auth/device/code",
+            json_body={"client_id": "llmfill-cli"}, timeout=30,
+        )
+        state = {
+            "device_code": resp["device_code"],
+            "user_code": resp["user_code"],
+            "verification_uri": resp.get("verification_uri"),
+            "verification_uri_complete": resp.get("verification_uri_complete"),
+            "expires_at": time.time() + float(resp.get("expires_in") or 900),
+            "interval": resp.get("interval") or 5,
+            "base_url": base_url,
+        }
+        _save_login_state(state)
+    elif state.get("base_url") != base_url:
+        raise ApiError(
+            "CONFIG_REQUIRED",
+            f"登录态是在 {state.get('base_url')} 发起的，与当前端点 {base_url} 不一致；"
+            "请重新运行 login（不带 --resume）。",
+        )
+
+    uri = state.get("verification_uri_complete") or state.get("verification_uri")
+    user_code = state["user_code"]
+    if not out.as_json:
+        print(f"请在浏览器打开并授权：{uri}")
+        print(f"确认代码：{user_code}")
+    # 自动开浏览器尽力而为（agent 沙箱常无桌面会话），失败不影响流程
+    try:
+        webbrowser.open(uri)
+    except Exception:
+        pass
+
+    try:
+        result = _poll_login(base_url, state, LOGIN_POLL_TIMEOUT)
+    except ApiError as exc:
+        # 终态错误：device_code 服务端已作废，本地登录态一并清理。
+        # 网络错误保留登录态（授权窗口内网络恢复后仍可 resume）。
+        if exc.code in ("access_denied", "expired_token"):
+            _clear_login_state()
+        raise
+
+    if result["status"] == "pending":
+        # 未完成不算失败：保留登录态，用户点完授权后 resume 即可取回
+        out.result(
+            {
+                "status": "pending",
+                "verification_uri_complete": uri,
+                "user_code": user_code,
+                "resume_hint": f"浏览器完成授权后运行：python scripts/llmfill.py login --resume",
+            },
+            ok=f"授权发起成功，等待浏览器确认（代码 {user_code}）。\n"
+               f"  授权链接：{uri}\n"
+               f"  若 90 秒内未完成：请在浏览器点完授权后运行 "
+               f"`python scripts/llmfill.py login --resume`。",
+        )
+        return
+
+    # 授权完成。注意与 config 不同：设备码令牌是**一次性交付**（服务端
+    # 会话已作废），whoami 自检失败也不能丢弃——必须先落盘再自检，
+    # 否则网络抖动一次就令牌永久丢失。
+    data = result.get("data") or {}
+    token_raw = data.get("token")
+    if not token_raw:
+        raise ApiError("PARSE_ERROR", "授权响应缺少令牌字段")
+    token = _validate_token(token_raw, "设备码授权")
+    cfg.update({
+        "base_url": base_url, "api_key": token,
+        "user_id": data.get("user_id"),
+    })
+    path = save_config(cfg)
+    _clear_login_state()
+
+    try:
+        whoami = request_json(base_url, token, "GET", "/v1/account/whoami")
+    except ApiError as exc:
+        out.result(
+            {"status": "ok", "saved": str(path), "verified": False, "error": str(exc)},
+            ok=f"登录成功，令牌已写入 {path}；但自检失败：{exc}"
+               "（可稍后运行 `python scripts/llmfill.py whoami` 复检）",
+        )
+        return
+
+    user_id = whoami.get("user_id")
+    balance = whoami.get("balance")
+    bal_txt = f"，余额 {balance}" if balance is not None else ""
+    out.result(
+        {
+            "status": "ok", "saved": str(path), "user_id": user_id,
+            "token_name": whoami.get("token_name"),
+            "email_masked": whoami.get("email_masked"),
+            "balance": balance,
+        },
+        ok=f"登录成功：{_identity_text(whoami)}{bal_txt}（令牌已写入 {path}）",
+    )
 
 
 def cmd_whoami(args, out: Output) -> None:
@@ -597,6 +790,13 @@ def build_parser() -> argparse.ArgumentParser:
     # whoami
     p = sub.add_parser("whoami", help="令牌自检与余额查询")
     p.set_defaults(func=cmd_whoami)
+
+    # login（设备码授权）
+    p = sub.add_parser("login", help="设备码登录：浏览器点一次授权，免复制粘贴令牌")
+    p.add_argument("--resume", action="store_true",
+                   help="续取上一次未完成的授权（授权窗口内有效，默认 15 分钟）")
+    p.add_argument("--allow-custom", action="store_true", help="批准非默认的自定义服务地址")
+    p.set_defaults(func=cmd_login)
 
     # discover
     p = sub.add_parser("discover", help="拉取接口清单（agent 自动发现）")

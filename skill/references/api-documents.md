@@ -31,6 +31,9 @@ multipart/form-data：
 - 余额不足（含透支额度）时 402 拒单：
   `{"detail": "余额不足：本次预估费用 1.34 元，可用额度不足，请充值后再试（充值地址 https://www.llmfill.com/profile）"}`
   （网关包装为 `INSUFFICIENT_QUOTA`，message 原样透传）
+- 入口上限（upload 与 estimate 同口径）：单文件超 50MB 返回 413
+  （网关包装 `FILE_TOO_LARGE`）、参考资料超过 20 份返回 400（`VALIDATION_ERROR`），
+  message 含具体上限与文件名，可直接转告用户。
 - 实扣金额在处理完成后的 status 响应 `tasks[].cost`（按真实 token 用量
   × 单价 × 利润倍数），以它为准向用户汇报。
 

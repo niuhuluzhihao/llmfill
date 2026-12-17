@@ -63,7 +63,10 @@ _opener = urllib.request.build_opener(_SameOriginRedirectHandler())
 
 
 def _headers_with_auth(api_key: str, extra: dict | None = None) -> dict:
-    headers = {"X-Auth-Token": api_key, "Accept": "application/json"}
+    headers = {"Accept": "application/json"}
+    # api_key 为空（设备码登录前的申请/轮询）不带认证头
+    if api_key:
+        headers["X-Auth-Token"] = api_key
     if extra:
         headers.update(extra)
     return headers
@@ -81,6 +84,12 @@ def _parse_error_body(raw: bytes, status: int) -> ApiError:
         if isinstance(err, dict):
             code = str(err.get("code") or "HTTP_ERROR")
             msg = str(err.get("message") or f"HTTP {status}")
+            return ApiError(code, msg, status)
+        if isinstance(err, str) and err:
+            # OAuth 标准错误体（设备码轮询）：{"error": "authorization_pending",
+            # "error_description": "..."}——error 是字符串，code 直接用其值
+            code = err
+            msg = str(body.get("error_description") or err)
             return ApiError(code, msg, status)
         detail = body.get("detail") or body.get("message")
         if isinstance(detail, str) and detail:

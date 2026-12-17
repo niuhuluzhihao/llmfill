@@ -1,6 +1,22 @@
 # 账号与配置
 
-## API Key 获取（唯一方式：网页界面）
+## 令牌获取（两种方式）
+
+### 方式 A：设备码登录（推荐，免复制粘贴）
+
+```bash
+python scripts/llmfill.py login
+```
+
+CLI 打印授权链接并尝试自动打开浏览器，用户在浏览器完成注册/登录（若尚未）
+并点「允许」后，令牌自动取回写入 `~/.llmfill/config.json`，全程无需复制粘贴
+（授权窗口默认 15 分钟）。签发的令牌与网页创建的令牌同格式（`aif_` 开头），
+个人中心列表标注「LLMFill CLI 授权」。
+
+> 90 秒内没点完会返回 `status: pending`，不是失败——用户点完「允许」后运行
+> `python scripts/llmfill.py login --resume` 续取即可。
+
+### 方式 B：网页手动创建（兜底，CI/高级用户）
 
 1. 访问 https://www.llmfill.com 注册并登录（注册需邮箱验证，必须在浏览器完成，
    无法通过 API/skill 注册）。
@@ -8,7 +24,8 @@
 3. 复制弹窗中的 `aif_` 开头明文。
 4. 令牌永久有效，忘记明文可随时在列表中点"查看令牌"（眼睛图标）再次获取。
 
-令牌特性：
+两种方式签发的令牌特性相同：
+
 - 明文可反复查看（服务端可逆加密存储），无需重发
 - 无过期时间，可随时删除
 - 删除后立即失效
@@ -32,12 +49,29 @@
 ```
 
 自建/代理部署时用 `config --base <url> --allow-custom` 显式批准自定义地址（批准
-持久化到 `approved_origins`，绑定精确 origin）。直接改 `base_url` 字段、或只设
-`LLMFILL_BASE_URL` 不会生效（fail-closed，防令牌被静默发往第三方）。
-环境变量 `LLMFILL_API_KEY` / `LLMFILL_BASE_URL` 优先于配置文件（CI 友好；
-`LLMFILL_BASE_URL` 须指向已批准的 origin）。
+持久化到 `approved_origins`，绑定精确 origin）。直接改 `base_url` 字段不会生效
+（fail-closed，防令牌被静默发往第三方）。
 
 无 Python 环境可手工创建此文件（curl 通道同样读取），见 `curl-guide.md`。
+
+### 环境变量（可选，普通用户无需设置）
+
+普通用户用 `login`（设备码授权）或 `config`（交互粘贴）即可，**无需设置任何
+环境变量**。以下变量只服务于自建部署、CI/自动化、本地调试：
+
+| 变量 | 用途 | 生效方式 |
+|---|---|---|
+| `LLMFILL_BASE_URL` | 覆盖服务地址 | `load_config` 时自动覆盖 `base_url`（须指向已批准的 origin） |
+| `LLMFILL_API_KEY` | 覆盖令牌 | `load_config` 时自动覆盖 `api_key`（优先于配置文件） |
+| `LLMFILL_ALLOW_INSECURE_HTTP` | 放行明文 HTTP | 值 `1`/`true`/`yes` 时生效（默认拒绝非 HTTPS） |
+| `LLMFILL_API_TOKEN` | 令牌来源（显式指定） | **不自动生效**，仅 `config --token-env LLMFILL_API_TOKEN` 时读取 |
+
+说明：
+
+- `--token-env` 只接受 `LLMFILL_API_TOKEN` / `LLMFILL_API_KEY` 两个变量名
+  （白名单，防误读其它服务的密钥）；`LLMFILL_API_TOKEN` 单独设置不会覆盖
+  配置文件里的令牌，想用环境变量注入令牌请用 `LLMFILL_API_KEY` 或 `--token-env`。
+- `LLMFILL_ALLOW_INSECURE_HTTP` 默认关闭，仅本地明文 HTTP 开发/测试时开启。
 
 ## GET /v1/account/whoami
 

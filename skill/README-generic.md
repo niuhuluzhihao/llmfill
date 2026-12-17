@@ -4,9 +4,9 @@
 
 # llmfill skill（LLMFill Agent Skill）
 
-将 [LLMFill](https://www.llmfill.com) 的 **Word 文档智能填写** 与 **知识库管理**
-能力封装为 Agent Skill：上传 .docx 让 AI 自动填表并下载结果；建知识库、
-传资料供填写时检索取答案。适用于各类 agent 应用，也可在终端直接手动使用。
+将 [LLMFill](https://www.llmfill.com) 的 **Word 文档智能填写**能力封装为
+Agent Skill：一次上传「模板 + 参考资料」，AI 自动填表并下载结果；资料需要
+反复复用时也可建知识库。适用于各类 agent 应用，也可在终端直接手动使用。
 
 > ⚠️ **隐私与数据外发**：本 skill 会把上传的 .docx 表单、知识库资料连同 API 令牌
 > 发送到 `llmfill.com` 远程处理/存储。请勿上传机密、个人敏感数据、受监管或仅限
@@ -24,17 +24,16 @@
 ## 快速开始
 
 ```bash
-# 1. 首次配置（只填 API Key，服务地址内置；无 Python 见 references/curl-guide.md）
-python scripts/llmfill.py config
+# 1. 首次登录（推荐：浏览器点一次授权，免复制粘贴令牌；90 秒内没点完可 login --resume 续取）
+python scripts/llmfill.py login
+#   手动粘贴令牌的兜底方式：python scripts/llmfill.py config
 
-# 2. 填一份表
-python scripts/llmfill.py fill 表单.docx --json
-
-# 3. 建知识库，填表时挂载
-python scripts/llmfill.py kb create --name "资料库"
-python scripts/llmfill.py kb upload <kb_id> 手册.pdf
-python scripts/llmfill.py fill 表单.docx --kb <kb_id>
+# 2. 一次上传「模板 + 参考资料」，自动填表
+python scripts/llmfill.py fill 表单.docx --material 资料.pdf
 ```
+
+资料需要**反复复用**时才建知识库（`kb create` + `kb upload` + `fill --kb`），
+详见 `references/api-knowledge.md`。
 
 详见 `SKILL.md`（skill 入口）与 `examples/`。
 
@@ -47,7 +46,15 @@ python scripts/llmfill.py fill 表单.docx --kb <kb_id>
 
 ## 版本
 
-- `1.0.7`：README 安装命令与版本说明对齐至 1.0.7（仅文档更新）。
+- `1.10.0`：新增设备码登录（`login` 命令，RFC 8628）——浏览器点一次「允许」即自动
+  取回令牌写入配置，免复制粘贴；签发的令牌与网页创建同格式，个人中心列表标注
+  「LLMFill CLI 授权」。
+- `1.0.9`：fill 命令对齐后端契约——新增 `--material`（一次性参考资料，随模板同传、
+  不落库）与 `--prefill-font-color`/`--prefill-bg-color`；`answer_source`/`mode`
+  走后端默认，不再作为 skill 参数暴露；费用预估 `/estimate` 纳入资料与知识库；
+  参考资料明确「一次性提交 vs 知识库分开提交」两条通道。
+- `1.0.8`：README 安装命令与版本说明对齐至 1.0.7（仅文档更新）。
+- `1.0.7`：优化部分secrets的描述。
 - `1.0.6`：`--token-env` 新增 secret 引用/掩码占位符识别（`store:xxx` / `***` 直接
   拒绝并引导用户本人配置，防 agent 平台 secrets 未注入时把占位符当令牌）；SKILL.md
   移除「用 secrets 中转令牌」的误导、明确 agent 场景由用户本人落 config.json；

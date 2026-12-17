@@ -23,7 +23,7 @@
 | `NOT_FOUND`            | 404     | 批次/知识库/文档/任务不存在；或接口未暴露         | 检查 ID；本 skill 不提供检索等未暴露接口                |
 | `METHOD_NOT_ALLOWED`   | 405     | 路径存在但方法不允许（如对 KB 详情用 GET）      | 检查方法/改用支持的命令                             |
 | `QUOTA_EXCEEDED`       | 409     | 知识库数（默认 10/用户）或文件数（默认 10/库）超上限 | 删旧建新                                     |
-| `FILE_TOO_LARGE`       | 413     | 单文件超 10MB                      | 拆分或压缩                                    |
+| `FILE_TOO_LARGE`       | 413     | 单文件超上限：知识库上传 10MB / 文档提交 50MB | 拆分或压缩（message 含具体上限）                |
 | `VALIDATION_ERROR`     | 400/422 | 参数校验失败                         | 检查字段类型/范围                                |
 | `RATE_LIMITED`         | 429     | 公开端点限流（openapi/health）         | 按 `Retry-After` 头等待重试                    |
 | `UPSTREAM_UNAVAILABLE` | 502     | 上游服务不可用/网关故障                   | 稍后重试                                     |

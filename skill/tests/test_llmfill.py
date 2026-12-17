@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -18,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 import api_client  # noqa: E402
 import config as config_mod  # noqa: E402
+import llmfill  # noqa: E402
 from api_client import ApiError, _encode_multipart, _filename_from_disposition, _parse_error_body, _safe_filename, poll_until_done  # noqa: E402
 
 
@@ -873,3 +875,197 @@ class TestFillContract:
         assert est[2]["form_fields"]["kb_ids"] == '["kb-1"]'
         fields = [f[0] for f in est[2]["files"]]
         assert "material_files" in fields
+
+
+# ---------------------------------------------------------------------------
+# login（设备码授权，RFC 8628）
+# ---------------------------------------------------------------------------
+
+
+_DEVICE_CODE_RESP = {
+    "device_code": "dev_code_123",
+    "user_code": "WDJB-MJHD",
+    "verification_uri": "https://www.llmfill.com/device",
+    "verification_uri_complete": "https://www.llmfill.com/device?user_code=WDJB-MJHD",
+    "expires_in": 900,
+    "interval": 5,
+}
+
+_TOKEN_RESP = {"token": "aif_device_flow_tok", "token_name": "LLMFill CLI 授权",
+               "user_id": "u-123"}
+
+
+class TestLogin:
+    """login 子命令：申请 -> 轮询 -> 取回令牌落盘 / 断点续取 / pending 提示。"""
+
+    def _setup(self, tmp_path, monkeypatch):
+        """重定向配置与登录态到临时目录，睡眠/开浏览器全部打桩。"""
+        monkeypatch.setattr(config_mod, "CONFIG_PATH", tmp_path / "config.json")
+        monkeypatch.setattr(config_mod, "CONFIG_DIR", tmp_path)
+        monkeypatch.setattr(llmfill, "CONFIG_DIR", tmp_path)
+        monkeypatch.setattr(llmfill, "LOGIN_STATE_PATH", tmp_path / "login_state.json")
+        monkeypatch.setattr(llmfill.time, "sleep", lambda s: None)
+        monkeypatch.setattr(llmfill.webbrowser, "open", lambda url: False)
+        # CLI 默认端点校验 https，无需改 env；网络层整体打桩
+        monkeypatch.delenv("LLMFILL_BASE_URL", raising=False)
+        monkeypatch.delenv("LLMFILL_API_KEY", raising=False)
+        monkeypatch.delenv("LLMFILL_API_TOKEN", raising=False)
+
+    def _run_login(self, monkeypatch, responses, *, resume=False):
+        """打桩 request_json 后执行 cmd_login，返回 (out, calls)。
+
+        responses: path -> 可调用（每次调用都用它）或可调用列表（每次弹出一个），
+        可调用返回 dict 或抛 ApiError。
+        calls: 记录 (method, path, api_key) 供断言调用顺序与认证头
+        """
+        calls = []
+        queues = {
+            p: (fns if not isinstance(fns, list) else list(fns))
+            for p, fns in responses.items()
+        }
+
+        def fake_request_json(base_url, api_key, method, path, **kw):
+            calls.append((method, path, api_key))
+            handler = queues[path]
+            if isinstance(handler, list):
+                fn = handler.pop(0)
+            else:
+                fn = handler
+            return fn(api_key)
+
+        monkeypatch.setattr(llmfill, "request_json", fake_request_json)
+        out = llmfill.Output(as_json=False)
+        args = type("A", (), {"resume": resume, "allow_custom": False})()
+        llmfill.cmd_login(args, out)
+        return calls
+
+    def test_oauth_error_body_parsed_as_pending(self):
+        """RFC 8628 OAuth 错误体：error 是字符串，code 应取其值。"""
+        exc = _parse_error_body(
+            b'{"error": "authorization_pending", "error_description": "x"}', 400
+        )
+        assert exc.code == "authorization_pending"
+
+    def test_login_success_saves_token(self, tmp_path, monkeypatch, capsys):
+        """完整流程：code 申请 -> 两次 pending -> 令牌落盘 -> 登录态清理。"""
+        self._setup(tmp_path, monkeypatch)
+        calls = self._run_login(monkeypatch, {
+            "/v1/auth/device/code": [lambda ak: dict(_DEVICE_CODE_RESP)],
+            "/v1/auth/device/token": [
+                lambda ak: (_ for _ in ()).throw(
+                    ApiError("authorization_pending", "等待授权", 400)),
+                lambda ak: (_ for _ in ()).throw(
+                    ApiError("authorization_pending", "等待授权", 400)),
+                lambda ak: dict(_TOKEN_RESP),
+            ],
+            "/v1/account/whoami": [
+                lambda ak: {"user_id": "u-123", "token_name": "LLMFill CLI 授权",
+                            "email_masked": "j***@g.com", "balance": 5.0},
+            ],
+        })
+        # 调用顺序：code -> token*3 -> whoami（whoami 带新令牌）
+        assert [c[1] for c in calls] == [
+            "/v1/auth/device/code", "/v1/auth/device/token", "/v1/auth/device/token",
+            "/v1/auth/device/token", "/v1/account/whoami",
+        ]
+        assert calls[-1][2] == "aif_device_flow_tok"
+        # 令牌与 user_id 落盘；登录态已清理
+        cfg = config_mod.load_config(require=False, check_approval=False)
+        assert cfg["api_key"] == "aif_device_flow_tok"
+        assert cfg["user_id"] == "u-123"
+        assert not llmfill.LOGIN_STATE_PATH.exists()
+        assert "登录成功" in capsys.readouterr().out
+
+    def test_login_pending_timeout_keeps_state_for_resume(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        """90 秒内未完成授权：退出但保留登录态，提示 resume。"""
+        self._setup(tmp_path, monkeypatch)
+        monkeypatch.setattr(llmfill, "LOGIN_POLL_TIMEOUT", 0.01)
+        self._run_login(monkeypatch, {
+            "/v1/auth/device/code": [lambda ak: dict(_DEVICE_CODE_RESP)],
+            "/v1/auth/device/token": lambda ak: (
+                (_ for _ in ()).throw(ApiError("authorization_pending", "等待授权", 400))
+            ),
+        })
+        # 登录态保留（断点续取），配置未写入令牌
+        assert llmfill.LOGIN_STATE_PATH.exists()
+        state = json.loads(llmfill.LOGIN_STATE_PATH.read_text(encoding="utf-8"))
+        assert state["device_code"] == "dev_code_123"
+        assert "login --resume" in capsys.readouterr().out
+        cfg = config_mod.load_config(require=False, check_approval=False)
+        assert not cfg.get("api_key")
+
+    def test_login_resume_skips_code_request(self, tmp_path, monkeypatch, capsys):
+        """resume：不重新申请 code，直接轮询既有 device_code。"""
+        self._setup(tmp_path, monkeypatch)
+        # 预置未完成登录态
+        llmfill._save_login_state({
+            "device_code": "dev_code_123", "user_code": "WDJB-MJHD",
+            "verification_uri_complete": "https://www.llmfill.com/device?user_code=WDJB-MJHD",
+            "expires_at": time.time() + 800, "interval": 0,
+            "base_url": config_mod.DEFAULT_BASE_URL,
+        })
+        calls = self._run_login(monkeypatch, {
+            "/v1/auth/device/token": [lambda ak: dict(_TOKEN_RESP)],
+            "/v1/account/whoami": [
+                lambda ak: {"user_id": "u-123", "balance": None},
+            ],
+        }, resume=True)
+        # 未调 /v1/auth/device/code，直接轮询
+        assert [c[1] for c in calls] == [
+            "/v1/auth/device/token", "/v1/account/whoami",
+        ]
+        cfg = config_mod.load_config(require=False, check_approval=False)
+        assert cfg["api_key"] == "aif_device_flow_tok"
+        assert not llmfill.LOGIN_STATE_PATH.exists()
+        assert "登录成功" in capsys.readouterr().out
+
+    def test_login_resume_expired_state_restarts(self, tmp_path, monkeypatch):
+        """resume 但登录态已过期：重新申请 code（走完整流程）。"""
+        self._setup(tmp_path, monkeypatch)
+        llmfill._save_login_state({
+            "device_code": "old", "user_code": "OLD",
+            "expires_at": time.time() - 10, "interval": 0,
+            "base_url": config_mod.DEFAULT_BASE_URL,
+        })
+        calls = self._run_login(monkeypatch, {
+            "/v1/auth/device/code": [lambda ak: dict(_DEVICE_CODE_RESP)],
+            "/v1/auth/device/token": [lambda ak: dict(_TOKEN_RESP)],
+            "/v1/account/whoami": [lambda ak: {"user_id": "u-123", "balance": None}],
+        }, resume=True)
+        assert calls[0][1] == "/v1/auth/device/code"
+        assert not llmfill.LOGIN_STATE_PATH.exists()
+
+    def test_login_token_saved_even_if_whoami_fails(self, tmp_path, monkeypatch, capsys):
+        """令牌一次性交付：whoami 自检失败也必须先落盘（否则令牌永久丢失）。"""
+
+        def whoami_fail(api_key):
+            raise ApiError("NETWORK_ERROR", "自检失败", 502)
+
+        self._setup(tmp_path, monkeypatch)
+        self._run_login(monkeypatch, {
+            "/v1/auth/device/code": [lambda ak: dict(_DEVICE_CODE_RESP)],
+            "/v1/auth/device/token": [lambda ak: dict(_TOKEN_RESP)],
+            "/v1/account/whoami": [whoami_fail],
+        })
+        cfg = config_mod.load_config(require=False, check_approval=False)
+        assert cfg["api_key"] == "aif_device_flow_tok"
+        assert cfg["user_id"] == "u-123"  # 取自 token 响应，不依赖 whoami
+        assert not llmfill.LOGIN_STATE_PATH.exists()
+        assert "自检失败" in capsys.readouterr().out
+
+    def test_login_denied_raises_clear_error(self, tmp_path, monkeypatch):
+        """用户拒绝授权：access_denied 直接报错，登录态按作废清理。"""
+        self._setup(tmp_path, monkeypatch)
+
+        def denied(api_key):
+            raise ApiError("access_denied", "用户拒绝了本次授权", 400)
+
+        with pytest.raises(ApiError) as excinfo:
+            self._run_login(monkeypatch, {
+                "/v1/auth/device/code": [lambda ak: dict(_DEVICE_CODE_RESP)],
+                "/v1/auth/device/token": [denied],
+            })
+        assert excinfo.value.code == "access_denied"
+        assert not llmfill.LOGIN_STATE_PATH.exists()
