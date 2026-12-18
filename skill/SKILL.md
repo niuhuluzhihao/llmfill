@@ -1,5 +1,14 @@
 ---
 name: llmfill
+version: 1.10.0
+display_name: LLMFill 智能填表
+display_name_en: LLMFill Form Filling
+description_zh: |
+  AI 自动填写 Word 文档（.docx）中的表单、问卷、清单与模板：上传模板与参考资料，
+  基于知识库或联网搜索提取答案并原格式回填，适用于尽调问卷（DDQ）、合规调查表、
+  申请表与批量填表。
+description_en: |
+  AI Word form filling — auto-fill any .docx form, questionnaire, survey, or template using reference documents, a knowledge base, or web search. Complete DDQs, due diligence questionnaires, compliance forms, applications, and checklists automatically. Built for document automation and batch form completion.
 description: |
   AI Word form filling — auto-fill any .docx form, questionnaire, survey, or template using reference documents, a knowledge base, or web search. Complete DDQs, due diligence questionnaires, compliance forms, applications, and checklists automatically. Built for document automation and batch form completion.
 # 机器可读权限声明（最小权限范围，工具/平台可据此做准入校验）
