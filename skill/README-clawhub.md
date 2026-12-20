@@ -11,7 +11,7 @@ Agent Skill：一次上传「模板 + 参考资料」，AI 自动填表并下载
 ## 安装（SkillHub）
 
 ```bash
-npx --yes clawhub@0.23.3 install llmfill@1.10.0    # 安装器与 skill 均锁定已审计版本
+npx --yes clawhub@0.23.3 install llmfill@1.11.0    # 安装器与 skill 均锁定已审计版本
 ```
 
 执行前可先做**完整性校验（fail-closed）**——从 npm registry 实时取 digest
@@ -24,7 +24,7 @@ expected='sha512-VwM6FQrZVarFRDiEqG42npUeyCu/iLhPnpO+b7kKIGRXv+TA6Lb8pboHnIgT6cm
   || echo 'clawhub@0.23.3 完整性校验失败，已中止安装'
 ```
 
-> 供应链说明：安装器锁定 `clawhub@0.23.3`，skill 锁定 `llmfill@1.10.0`，二者均固定到
+> 供应链说明：安装器锁定 `clawhub@0.23.3`，skill 锁定 `llmfill@1.11.0`，二者均固定到
 > 已审计的具体版本（`--yes` 跳过首次安装的交互确认，适配 agent 非交互场景）。
 > 升级任一版本前请先核对新版本再更新此处版本号。注意：锁定版本不等于强制校验
 > integrity；需要严格校验时，请先核对 npm registry digest 再执行。
@@ -56,6 +56,13 @@ python scripts/llmfill.py fill 表单.docx --material 资料.pdf
 
 ## 版本
 
+- `1.11.0`：`login` 增加 whoami 预检（本地已有有效令牌时直接返回
+  `already_logged_in`，不再重发设备码；`--force` 强制重新授权）与
+  `needs_browser_open` / `open_requires_user_click` 信号：非交互环境
+  （agent 沙箱、管道等）不再自动拉起浏览器，授权链接须由用户点击确认后
+  再用平台能力在系统浏览器中打开；新增 `--no-open` 供交互终端关闭自动打开；
+  Windows 下补充 `os.startfile` 兜底；SKILL.md 明确 agent 应让用户点击确认
+  后打开系统浏览器，并在超时内续跑 `login --resume`。
 - `1.10.0`：新增设备码登录（`login` 命令，RFC 8628）——浏览器点一次「允许」即自动
   取回令牌写入配置，免复制粘贴；签发的令牌与网页创建同格式，个人中心列表标注
   「LLMFill CLI 授权」。

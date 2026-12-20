@@ -364,6 +364,51 @@ def _poll_login(base_url: str, state: dict, timeout: float) -> dict:
     return {"status": "pending"}
 
 
+def _open_browser(uri: str) -> bool:
+    """尽力打开系统浏览器，成功返回 True。
+
+    agent 沙箱常无桌面会话，webbrowser.open 会静默失败；Windows 下再尝试
+    os.startfile。都失败时返回 False，由调用方在输出里明确告知需要由
+    agent/用户手动打开链接（needs_browser_open），不再静默吞掉。
+    """
+    try:
+        if webbrowser.open(uri):
+            return True
+    except Exception:
+        pass
+    try:
+        if sys.platform == "win32":
+            os.startfile(uri)  # type: ignore[attr-defined]
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _is_interactive() -> bool:
+    """是否由人在可交互终端中手动运行（stdin/stdout 均为 TTY）。
+
+    非交互环境（agent 沙箱、管道、cron 等）一律不自动拉起浏览器：模型驱动的
+    进程不应静默把用户带到外部站点，授权链接须由用户在对话中点击确认后，
+    再由 agent 用平台能力在系统浏览器中打开。
+    """
+    try:
+        return bool(sys.stdin.isatty() and sys.stdout.isatty())
+    except Exception:
+        return False
+
+
+def _already_logged_in(cfg: dict, base_url: str) -> dict | None:
+    """已有本地令牌时用 whoami 校验：有效返回 whoami 数据，否则返回 None。"""
+    existing = (cfg.get("api_key") or "").strip()
+    if not existing:
+        return None
+    try:
+        return request_json(base_url, existing, "GET", "/v1/account/whoami", timeout=15)
+    except ApiError:
+        return None
+
+
 def cmd_login(args, out: Output) -> None:
     """设备码登录：申请授权码 -> 打开浏览器 -> 轮询取回 aif_ 令牌。
 
@@ -377,6 +422,26 @@ def cmd_login(args, out: Output) -> None:
     )
     if not is_default_base(base_url):
         _approve_custom_base(cfg, base_url, args.allow_custom)
+
+    # 已登录预检：本地已有有效令牌时不发新设备码（否则每次 login 都会
+    # 作废旧 device_flow 令牌并新建一条）。--force 可强制重新授权/换账号。
+    if not getattr(args, "resume", False) and not getattr(args, "force", False):
+        existing = _already_logged_in(cfg, base_url)
+        if existing is not None:
+            bal_txt = (f"，余额 {existing.get('balance')}"
+                       if existing.get("balance") is not None else "")
+            out.result(
+                {
+                    "status": "already_logged_in",
+                    "user_id": existing.get("user_id"),
+                    "token_name": existing.get("token_name"),
+                    "email_masked": existing.get("email_masked"),
+                    "balance": existing.get("balance"),
+                },
+                ok=f"已登录：{_identity_text(existing)}{bal_txt}"
+                   "（无需重新授权；如需切换账号请加 --force）",
+            )
+            return
 
     # --resume：沿用服务端仍在授权窗口内的会话；否则新建
     state = _load_login_state() if args.resume else None
@@ -409,11 +474,12 @@ def cmd_login(args, out: Output) -> None:
     if not out.as_json:
         print(f"请在浏览器打开并授权：{uri}")
         print(f"确认代码：{user_code}")
-    # 自动开浏览器尽力而为（agent 沙箱常无桌面会话），失败不影响流程
-    try:
-        webbrowser.open(uri)
-    except Exception:
-        pass
+    # 自动拉起浏览器仅限「人在交互终端手动运行」（且未传 --no-open、非
+    # --resume）：agent 沙箱/管道（非 TTY）一律不打开，改为输出可点击链接，
+    # 要求 agent 先由用户点击确认，再用平台能力在系统浏览器中打开。
+    no_open = bool(getattr(args, "no_open", False))
+    should_open = (not no_open) and (not args.resume) and _is_interactive()
+    browser_opened = _open_browser(uri) if should_open else False
 
     try:
         result = _poll_login(base_url, state, LOGIN_POLL_TIMEOUT)
@@ -426,16 +492,32 @@ def cmd_login(args, out: Output) -> None:
 
     if result["status"] == "pending":
         # 未完成不算失败：保留登录态，用户点完授权后 resume 即可取回
+        # needs_browser_open=true 时，agent 不得静默打开链接：须在对话里给出
+        # 可点击的授权链接（显示域名 llmfill.com），由用户点击确认后，再用
+        # 平台能力在系统浏览器中打开。
         out.result(
             {
                 "status": "pending",
                 "verification_uri_complete": uri,
                 "user_code": user_code,
+                "browser_opened": browser_opened,
+                "needs_browser_open": not browser_opened,
+                "open_requires_user_click": not browser_opened,
+                "open_confirm_text": (
+                    "请用户点击确认后，在系统浏览器中打开 llmfill.com 授权页"
+                    if not browser_opened else ""
+                ),
                 "resume_hint": f"浏览器完成授权后运行：python scripts/llmfill.py login --resume",
             },
             ok=f"授权发起成功，等待浏览器确认（代码 {user_code}）。\n"
                f"  授权链接：{uri}\n"
-               f"  若 90 秒内未完成：请在浏览器点完授权后运行 "
+               f"  已有账号：在页面登录后点「允许」。\n"
+               f"  没有账号：在页面点「免费注册」，注册后会自动回到授权页，再点「允许」。\n"
+               + ("" if browser_opened else
+                  "  当前为非交互环境/未自动打开浏览器：请在对话中给出上面的链接，"
+                  "由用户点击确认后，再用平台能力在系统浏览器中打开"
+                  "（不要静默自动打开）。\n")
+               + f"  若 90 秒内未完成：请在浏览器点完授权后运行 "
                f"`python scripts/llmfill.py login --resume`。",
         )
         return
@@ -795,6 +877,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("login", help="设备码登录：浏览器点一次授权，免复制粘贴令牌")
     p.add_argument("--resume", action="store_true",
                    help="续取上一次未完成的授权（授权窗口内有效，默认 15 分钟）")
+    p.add_argument("--force", action="store_true",
+                   help="忽略本地已有令牌，强制重新发起设备码授权（切换账号时用）")
+    p.add_argument("--no-open", action="store_true",
+                   help="不自动打开系统浏览器，只输出授权链接（交给调用方确认后打开）")
     p.add_argument("--allow-custom", action="store_true", help="批准非默认的自定义服务地址")
     p.set_defaults(func=cmd_login)
 

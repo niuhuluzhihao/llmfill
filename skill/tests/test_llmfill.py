@@ -906,6 +906,9 @@ class TestLogin:
         monkeypatch.setattr(llmfill, "LOGIN_STATE_PATH", tmp_path / "login_state.json")
         monkeypatch.setattr(llmfill.time, "sleep", lambda s: None)
         monkeypatch.setattr(llmfill.webbrowser, "open", lambda url: False)
+        monkeypatch.setattr(llmfill, "_open_browser", lambda uri: False)
+        # 测试进程默认非 TTY（agent/管道场景）：不自动拉起浏览器
+        monkeypatch.setattr(llmfill, "_is_interactive", lambda: False)
         # CLI 默认端点校验 https，无需改 env；网络层整体打桩
         monkeypatch.delenv("LLMFILL_BASE_URL", raising=False)
         monkeypatch.delenv("LLMFILL_API_KEY", raising=False)
@@ -935,7 +938,8 @@ class TestLogin:
 
         monkeypatch.setattr(llmfill, "request_json", fake_request_json)
         out = llmfill.Output(as_json=False)
-        args = type("A", (), {"resume": resume, "allow_custom": False})()
+        args = type("A", (), {"resume": resume, "allow_custom": False,
+                              "force": False, "no_open": False})()
         llmfill.cmd_login(args, out)
         return calls
 
@@ -1069,3 +1073,189 @@ class TestLogin:
             })
         assert excinfo.value.code == "access_denied"
         assert not llmfill.LOGIN_STATE_PATH.exists()
+
+    def test_login_precheck_already_logged_in(self, tmp_path, monkeypatch, capsys):
+        """已有有效令牌：whoami 预检通过直接返回，不再申请设备码。"""
+        self._setup(tmp_path, monkeypatch)
+        config_mod.save_config({"base_url": config_mod.DEFAULT_BASE_URL,
+                                "api_key": "aif_existing_token"})
+        calls = self._run_login(monkeypatch, {
+            "/v1/account/whoami": [
+                lambda ak: {"user_id": "u-9", "token_name": "个人令牌",
+                            "email_masked": "a***@b.com", "balance": 3.0},
+            ],
+        })
+        assert [c[1] for c in calls] == ["/v1/account/whoami"]
+        assert "已登录" in capsys.readouterr().out
+        # 未生成新令牌，配置保持不变
+        cfg = config_mod.load_config(require=False, check_approval=False)
+        assert cfg["api_key"] == "aif_existing_token"
+
+    def test_login_precheck_invalid_token_falls_through(self, tmp_path, monkeypatch):
+        """本地令牌已失效：预检失败后照常申请设备码。"""
+        self._setup(tmp_path, monkeypatch)
+        config_mod.save_config({"base_url": config_mod.DEFAULT_BASE_URL,
+                                "api_key": "aif_stale_token"})
+        calls = self._run_login(monkeypatch, {
+            "/v1/account/whoami": [
+                lambda ak: (_ for _ in ()).throw(ApiError("INVALID_TOKEN", "令牌无效", 401)),
+                lambda ak: {"user_id": "u-123", "balance": None},
+            ],
+            "/v1/auth/device/code": [lambda ak: dict(_DEVICE_CODE_RESP)],
+            "/v1/auth/device/token": [lambda ak: dict(_TOKEN_RESP)],
+        })
+        assert calls[1][1] == "/v1/auth/device/code"
+
+    def test_login_force_skips_precheck(self, tmp_path, monkeypatch):
+        """--force：即使本地令牌有效也重新走设备码（切换账号）。"""
+        self._setup(tmp_path, monkeypatch)
+        config_mod.save_config({"base_url": config_mod.DEFAULT_BASE_URL,
+                                "api_key": "aif_existing_token"})
+        calls = []
+
+        def fake_request_json(base_url, api_key, method, path, **kw):
+            calls.append((method, path, api_key))
+            if path == "/v1/auth/device/code":
+                return dict(_DEVICE_CODE_RESP)
+            if path == "/v1/auth/device/token":
+                return dict(_TOKEN_RESP)
+            if path == "/v1/account/whoami":
+                return {"user_id": "u-123", "balance": None}
+            raise AssertionError(f"unexpected path {path}")
+
+        monkeypatch.setattr(llmfill, "request_json", fake_request_json)
+        args = type("A", (), {"resume": False, "allow_custom": False,
+                              "force": True, "no_open": False})()
+        llmfill.cmd_login(args, llmfill.Output(as_json=False))
+        assert calls[0][1] == "/v1/auth/device/code"
+
+    def test_login_pending_reports_browser_open_state(self, tmp_path, monkeypatch, capsys):
+        """浏览器打不开时：pending 输出带 needs_browser_open=true 与提示文案。"""
+        self._setup(tmp_path, monkeypatch)
+        monkeypatch.setattr(llmfill, "LOGIN_POLL_TIMEOUT", 0.01)
+        monkeypatch.setattr(llmfill, "_open_browser", lambda uri: False)
+        calls = []
+
+        def fake_request_json(base_url, api_key, method, path, **kw):
+            calls.append((method, path, api_key))
+            if path == "/v1/auth/device/code":
+                return dict(_DEVICE_CODE_RESP)
+            if path == "/v1/auth/device/token":
+                raise ApiError("authorization_pending", "等待授权", 400)
+            raise AssertionError(f"unexpected path {path}")
+
+        monkeypatch.setattr(llmfill, "request_json", fake_request_json)
+        args = type("A", (), {"resume": False, "allow_custom": False,
+                              "force": False, "no_open": False})()
+        llmfill.cmd_login(args, llmfill.Output(as_json=True))
+        out_json = json.loads(capsys.readouterr().out)
+        assert out_json["status"] == "pending"
+        assert out_json["browser_opened"] is False
+        assert out_json["needs_browser_open"] is True
+
+    def test_login_pending_browser_opened_true(self, tmp_path, monkeypatch, capsys):
+        """交互终端（人在本地手动运行）且允许打开时：自动拉起浏览器。"""
+        self._setup(tmp_path, monkeypatch)
+        monkeypatch.setattr(llmfill, "LOGIN_POLL_TIMEOUT", 0.01)
+        monkeypatch.setattr(llmfill, "_is_interactive", lambda: True)
+        monkeypatch.setattr(llmfill, "_open_browser", lambda uri: True)
+
+        def fake_request_json(base_url, api_key, method, path, **kw):
+            if path == "/v1/auth/device/code":
+                return dict(_DEVICE_CODE_RESP)
+            if path == "/v1/auth/device/token":
+                raise ApiError("authorization_pending", "等待授权", 400)
+            raise AssertionError(f"unexpected path {path}")
+
+        monkeypatch.setattr(llmfill, "request_json", fake_request_json)
+        args = type("A", (), {"resume": False, "allow_custom": False,
+                              "force": False, "no_open": False})()
+        llmfill.cmd_login(args, llmfill.Output(as_json=True))
+        out_json = json.loads(capsys.readouterr().out)
+        assert out_json["browser_opened"] is True
+        assert out_json["needs_browser_open"] is False
+        assert out_json["open_requires_user_click"] is False
+
+    def test_login_non_interactive_never_opens_browser(self, tmp_path, monkeypatch, capsys):
+        """非交互环境（agent 沙箱/管道）：即使 _open_browser 可用也不自动打开。"""
+        self._setup(tmp_path, monkeypatch)
+        monkeypatch.setattr(llmfill, "LOGIN_POLL_TIMEOUT", 0.01)
+        monkeypatch.setattr(llmfill, "_is_interactive", lambda: False)
+        opened = []
+        monkeypatch.setattr(llmfill, "_open_browser", lambda uri: opened.append(uri) or True)
+
+        def fake_request_json(base_url, api_key, method, path, **kw):
+            if path == "/v1/auth/device/code":
+                return dict(_DEVICE_CODE_RESP)
+            if path == "/v1/auth/device/token":
+                raise ApiError("authorization_pending", "等待授权", 400)
+            raise AssertionError(f"unexpected path {path}")
+
+        monkeypatch.setattr(llmfill, "request_json", fake_request_json)
+        args = type("A", (), {"resume": False, "allow_custom": False,
+                              "force": False, "no_open": False})()
+        llmfill.cmd_login(args, llmfill.Output(as_json=True))
+        out_json = json.loads(capsys.readouterr().out)
+        assert opened == []  # 未静默打开
+        assert out_json["browser_opened"] is False
+        assert out_json["needs_browser_open"] is True
+        assert out_json["open_requires_user_click"] is True
+        assert out_json["open_confirm_text"]
+
+    def test_login_no_open_flag_in_interactive_mode(self, tmp_path, monkeypatch, capsys):
+        """交互终端传 --no-open：不自动打开，交由调用方确认后打开。"""
+        self._setup(tmp_path, monkeypatch)
+        monkeypatch.setattr(llmfill, "LOGIN_POLL_TIMEOUT", 0.01)
+        monkeypatch.setattr(llmfill, "_is_interactive", lambda: True)
+        opened = []
+        monkeypatch.setattr(llmfill, "_open_browser", lambda uri: opened.append(uri) or True)
+
+        def fake_request_json(base_url, api_key, method, path, **kw):
+            if path == "/v1/auth/device/code":
+                return dict(_DEVICE_CODE_RESP)
+            if path == "/v1/auth/device/token":
+                raise ApiError("authorization_pending", "等待授权", 400)
+            raise AssertionError(f"unexpected path {path}")
+
+        monkeypatch.setattr(llmfill, "request_json", fake_request_json)
+        args = type("A", (), {"resume": False, "allow_custom": False,
+                              "force": False, "no_open": True})()
+        llmfill.cmd_login(args, llmfill.Output(as_json=True))
+        out_json = json.loads(capsys.readouterr().out)
+        assert opened == []
+        assert out_json["needs_browser_open"] is True
+
+    def test_login_resume_never_opens_browser(self, tmp_path, monkeypatch, capsys):
+        """--resume 续取阶段：授权页早已打开，不再重复拉起浏览器。"""
+        self._setup(tmp_path, monkeypatch)
+        monkeypatch.setattr(llmfill, "_is_interactive", lambda: True)
+        opened = []
+        monkeypatch.setattr(llmfill, "_open_browser", lambda uri: opened.append(uri) or True)
+        llmfill._save_login_state({
+            "device_code": "dev_code_123", "user_code": "WDJB-MJHD",
+            "verification_uri_complete": "https://www.llmfill.com/device?user_code=WDJB-MJHD",
+            "expires_at": time.time() + 800, "interval": 0,
+            "base_url": config_mod.DEFAULT_BASE_URL,
+        })
+
+        def fake_request_json(base_url, api_key, method, path, **kw):
+            if path == "/v1/auth/device/token":
+                return dict(_TOKEN_RESP)
+            if path == "/v1/account/whoami":
+                return {"user_id": "u-123", "balance": None}
+            raise AssertionError(f"unexpected path {path}")
+
+        monkeypatch.setattr(llmfill, "request_json", fake_request_json)
+        args = type("A", (), {"resume": True, "allow_custom": False,
+                              "force": False, "no_open": False})()
+        llmfill.cmd_login(args, llmfill.Output(as_json=True))
+        assert opened == []
+
+    def test_open_browser_fallback_startfile(self, monkeypatch):
+        """webbrowser 失败时尝试 os.startfile（Windows 兜底）。"""
+        monkeypatch.setattr(llmfill.webbrowser, "open", lambda url: False)
+        monkeypatch.setattr(llmfill.sys, "platform", "win32")
+        opened = []
+        monkeypatch.setattr(llmfill.os, "startfile", lambda uri: opened.append(uri), raising=False)
+        assert llmfill._open_browser("https://www.llmfill.com/device?user_code=X") is True
+        assert opened == ["https://www.llmfill.com/device?user_code=X"]
